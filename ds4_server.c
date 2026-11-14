@@ -12414,6 +12414,15 @@ static int server_prefill_quantum_for(const server *s,
         ds4_engine_is_glm53(s->engine)) {
         quantum = 1024;
     }
+    /* Qwen3.8 pays nearly a full chunk's fixed cost for every slice, so 128-
+     * token slices cut prefill from ~520 to ~56 t/s while each slice still
+     * held the decode batch for ~2 s (~2 t/s per stream).  With four agents
+     * on --batched-session 4 (M5 Max, Q4), a 2048 floor took the run from
+     * 607 s to 334 s and decode to ~11.5 t/s per stream. */
+    if (generation_active && quantum < 2048 && s->engine &&
+        ds4_engine_is_qwen4(s->engine)) {
+        quantum = 2048;
+    }
     return quantum;
 }
 

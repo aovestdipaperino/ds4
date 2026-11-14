@@ -85,6 +85,9 @@ use the ordered fallback.
 
 Long prefills yield to active decoders in bounded intervals, normally 128
 tokens. `--mixed-prefill-quantum N` changes that interval for testing.
+GLM 5.3 never slices below 1024 tokens and Qwen3.8 never below 2048: their
+per-slice cost is close to a full chunk's, so small slices slow both prefill
+and the decoders waiting on it.
 Session-batched serving uses ordinary target decoding, except Qwen3.8 on
 Metal, where `--mtp` also batches speculative decoding. Its
 `--mtp-exact-sampling` mode uses ordinary batches for nonzero-temperature
