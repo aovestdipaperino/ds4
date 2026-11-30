@@ -2863,6 +2863,66 @@ static int ds4_gpu_compile_tensor_probe(void) {
     return 0;
 }
 
+typedef enum {
+    DS4_APPLE_GEN_UNKNOWN = 0,
+    DS4_APPLE_GEN_M1 = 1,
+    DS4_APPLE_GEN_M2 = 2,
+    DS4_APPLE_GEN_M3 = 3,
+    DS4_APPLE_GEN_M4 = 4,
+    DS4_APPLE_GEN_M5 = 5,
+    DS4_APPLE_GEN_M6_PLUS = 6,
+} ds4_apple_gen;
+
+typedef enum {
+    DS4_APPLE_TIER_BASE = 0,
+    DS4_APPLE_TIER_PRO = 1,
+    DS4_APPLE_TIER_MAX = 2,
+    DS4_APPLE_TIER_ULTRA = 3,
+} ds4_apple_tier;
+
+/* Runtime-detected processor capabilities & Qwen4 tuning profile.
+ * Populated once in ds4_gpu_detect_metal4_features() from the Metal device
+ * name, Metal 4 family, and TensorOps probe; never hardcoded at compile time. */
+typedef struct {
+    ds4_apple_gen  gen;
+    ds4_apple_tier tier;
+    bool           has_metal4;
+    bool           has_nax;
+    bool           qwen4_nax_idx_score;
+    bool           qwen4_nax_attn;
+    bool           qwen4_nax_dense_f32;
+    uint32_t       qwen4_mtp_draft_rows;
+} ds4_metal_proc_profile;
+
+static ds4_metal_proc_profile g_proc_profile;
+
+static void ds4_metal_detect_proc_profile(void) {
+    memset(&g_proc_profile, 0, sizeof(g_proc_profile));
+    if (strncmp(g_metal_device_name, "Apple M", 7) == 0 &&
+        g_metal_device_name[7] >= '1' && g_metal_device_name[7] <= '9') {
+        const int g = g_metal_device_name[7] - '0';
+        g_proc_profile.gen = g >= 6 ? DS4_APPLE_GEN_M6_PLUS : (ds4_apple_gen)g;
+    }
+    if (ds4_gpu_device_name_contains("Ultra"))      g_proc_profile.tier = DS4_APPLE_TIER_ULTRA;
+    else if (ds4_gpu_device_name_contains("Max"))   g_proc_profile.tier = DS4_APPLE_TIER_MAX;
+    else if (ds4_gpu_device_name_contains("Pro"))   g_proc_profile.tier = DS4_APPLE_TIER_PRO;
+    else                                            g_proc_profile.tier = DS4_APPLE_TIER_BASE;
+
+    g_proc_profile.has_metal4 = g_metal4_family_supported != 0;
+    g_proc_profile.has_nax = g_metal4_tensor_api_enabled != 0;
+    /* Enable Metal 4 TensorOps (NAX) Qwen4 prefill kernels automatically on
+     * processors with hardware Neural Accelerators (M5+ / Metal 4 TensorOps).
+     * Pre-M5 chips keep their tuned simdgroup_multiply_accumulate kernels. */
+    g_proc_profile.qwen4_nax_idx_score = g_proc_profile.has_nax && g_proc_profile.gen >= DS4_APPLE_GEN_M5;
+    g_proc_profile.qwen4_nax_attn      = g_proc_profile.has_nax && g_proc_profile.gen >= DS4_APPLE_GEN_M5;
+    g_proc_profile.qwen4_nax_dense_f32 = g_proc_profile.has_nax && g_proc_profile.gen >= DS4_APPLE_GEN_M5;
+    /* On Apple M5+ unified-memory systems, the 248K-vocab MTP draft LM head
+     * accounts for ~82% of draft bytes; scoring the leading 65536 merge-order
+     * rows cuts draft LM head reads 3.8x while target verify stays full-vocab
+     * (bit-exact greedy equivalence). */
+    g_proc_profile.qwen4_mtp_draft_rows = g_proc_profile.gen >= DS4_APPLE_GEN_M5 ? 65536u : 0u;
+}
+
 static void ds4_gpu_detect_metal4_features(void) {
     g_metal4_runtime_available = 0;
     g_metal4_family_supported = 0;
@@ -2924,6 +2984,7 @@ static void ds4_gpu_detect_metal4_features(void) {
         }
     }
 #endif
+    ds4_metal_detect_proc_profile();
 }
 
 static int ds4_gpu_warm_model_views(void) {
@@ -48124,6 +48185,7 @@ enum {
     QWEN4_K_IDX_SELECT,
     QWEN4_K_IDX_SELECT_PRE,
     QWEN4_K_IDX_SCORE_MM,
+    QWEN4_K_IDX_SCORE_MM_NAX,
     QWEN4_K_IDX_EXPAND,
     QWEN4_K_ATTN_DECODE_NPT8,
     QWEN4_K_ATTN_DECODE_NPT4,
@@ -48134,6 +48196,7 @@ enum {
     QWEN4_K_ATTN_MERGE_WIDE_NPT8,
     QWEN4_K_ATTN_MERGE_WIDE_NPT4,
     QWEN4_K_ATTN_MM,
+    QWEN4_K_ATTN_MM_NAX,
     QWEN4_K_MOE_MID,
     QWEN4_K_MOE_MID_Q4K,
     QWEN4_K_MOE_MID_Q4K_NR1,
@@ -48170,6 +48233,7 @@ enum {
     QWEN4_K_MOE_MM_DOWN_NAXC64,
     QWEN4_K_ROWS_F32_TO_F16,
     QWEN4_K_DENSE_MM,
+    QWEN4_K_DENSE_MM_F32_NAX,
     QWEN4_K_DENSE_MM_REDUCE,
     QWEN4_K_BATCH_MM_Q8_T1,
     QWEN4_K_BATCH_MM_Q8_T2,
@@ -48229,6 +48293,7 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_idx_select",
     "kernel_qwen4_idx_select_pre",
     "kernel_qwen4_idx_score_mm",
+    "kernel_qwen4_idx_score_mm_nax",
     "kernel_qwen4_idx_expand",
     "kernel_qwen4_attn_decode_npt8",
     "kernel_qwen4_attn_decode_npt4",
@@ -48239,6 +48304,7 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_attn_merge_wide_npt8",
     "kernel_qwen4_attn_merge_wide_npt4",
     "kernel_qwen4_attn_mm",
+    "kernel_qwen4_attn_mm_nax",
     "kernel_qwen4_moe_mid",
     "kernel_qwen4_moe_mid_q4k",
     "kernel_qwen4_moe_mid_q4k_nr1",
@@ -48275,6 +48341,7 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_moe_mm_down_naxc64",
     "kernel_qwen4_rows_f32_to_f16",
     "kernel_qwen4_dense_mm",
+    "kernel_qwen4_dense_mm_f32_nax",
     "kernel_qwen4_dense_mm_reduce",
     "kernel_qwen4_batch_mm_q8_t1",
     "kernel_qwen4_batch_mm_q8_t2",
@@ -48494,6 +48561,10 @@ static uint32_t qwen4_expert_row_bytes(uint32_t weight_type, uint32_t in_dim) {
 int ds4_gpu_qwen4_decode_fusions_enabled(void) {
     const int override = ds4_gpu_env_bool("DS4_QWEN4_DECODE_FUSIONS");
     return override >= 0 ? override : ds4_gpu_device_name_contains("M3 Ultra");
+}
+
+uint32_t ds4_gpu_qwen4_mtp_draft_rows_default(void) {
+    return g_proc_profile.qwen4_mtp_draft_rows;
 }
 
 int ds4_gpu_qwen4_hc_combine_norm_tensor(
@@ -49148,7 +49219,11 @@ int ds4_gpu_qwen4_idx_score_tensor(
         return 0;
     }
     if (n_tokens > 2u && n_idx_head == 4u && idx_dim == 128u) {
-        return qwen4_dispatch(QWEN4_K_IDX_SCORE_MM, &args, sizeof(args), b, 3,
+        const int nax_override = ds4_gpu_env_bool("DS4_QWEN4_IDX_SCORE_NAX");
+        const bool use_nax = ds4_gpu_mpp_available() &&
+            (nax_override >= 0 ? nax_override > 0 : g_proc_profile.qwen4_nax_idx_score);
+        return qwen4_dispatch(use_nax ? QWEN4_K_IDX_SCORE_MM_NAX : QWEN4_K_IDX_SCORE_MM,
+                              &args, sizeof(args), b, 3,
                               MTLSizeMake((n_blocks + 63) / 64, (n_tokens + 15) / 16, 1), MTLSizeMake(128, 1, 1), 0);
     }
     /* staged queries and vector key loads, plus the tile maxima the
@@ -49277,7 +49352,11 @@ int ds4_gpu_qwen4_attn_decode_tensor(
      * relative to one-token continuation; large prefills retain matrix tiles. */
     if (n_splits == 1 && n_tokens > 8u && head_dim == 256u && n_head / n_head_kv <= 16u &&
         getenv("DS4_QWEN4_NO_ATTN_MM") == NULL) {
-        return qwen4_dispatch(QWEN4_K_ATTN_MM, &args, sizeof(args), b, 7,
+        const int nax_override = ds4_gpu_env_bool("DS4_QWEN4_ATTN_NAX");
+        const bool use_nax = ds4_gpu_mpp_available() &&
+            (nax_override >= 0 ? nax_override > 0 : g_proc_profile.qwen4_nax_attn);
+        return qwen4_dispatch(use_nax ? QWEN4_K_ATTN_MM_NAX : QWEN4_K_ATTN_MM,
+                              &args, sizeof(args), b, 7,
                               MTLSizeMake(n_head_kv, n_tokens, 1), MTLSizeMake(128, 1, 1), 0);
     }
     const int kd = head_dim == 256u ? QWEN4_K_ATTN_DECODE_NPT8 :
@@ -50266,6 +50345,17 @@ int ds4_gpu_qwen4_dense_mm_tensor(
         !qwen4_bind_tensor(&b[1], x, (uint64_t)n_tokens * in_dim * sizeof(float), "dense mm input") ||
         !qwen4_bind_tensor(&b[2], out, (uint64_t)n_tokens * out_rows * sizeof(float), "dense mm output")) {
         return 0;
+    }
+    /* Runtime-detected Metal 4 TensorOps (NAX) fast path for F32 router/dense
+     * prefill projections on M5+ Apple Silicon (skipped in --quality mode). */
+    const int f32_nax_override = ds4_gpu_env_bool("DS4_QWEN4_DENSE_F32_NAX");
+    const bool use_f32_nax = !g_quality_mode && weight_type == 0u &&
+        n_tokens >= 64u && (in_dim % 32u) == 0u && ds4_gpu_mpp_available() &&
+        (f32_nax_override >= 0 ? f32_nax_override > 0 : g_proc_profile.qwen4_nax_dense_f32);
+    if (use_f32_nax) {
+        return qwen4_dispatch(QWEN4_K_DENSE_MM_F32_NAX, &args, sizeof(args), b, 3,
+                              MTLSizeMake((out_rows + 63u) / 64u, (n_tokens + 63u) / 64u, 1),
+                              MTLSizeMake(128, 1, 1), 0);
     }
     /* A projection whose output is narrow gives this grid only a few
      * threadgroups when the batch is a decode step; split k until the

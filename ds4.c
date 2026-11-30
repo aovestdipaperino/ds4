@@ -59232,8 +59232,15 @@ static bool qwen4_graph_fused(const ds4_qwen4_gpu_graph *g, uint32_t T) {
 static uint32_t qwen4_mtp_draft_rows(void) {
     /* read per cycle so the A/B harnesses can switch it per step */
     const char *env = getenv("DS4_QWEN4_MTP_DRAFT_ROWS");
-    const long long v = env && env[0] ? strtoll(env, NULL, 10) : 0;
-    return v > 0 && v < (long long)DS4_N_VOCAB ? (uint32_t)v : DS4_N_VOCAB;
+    if (env && env[0]) {
+        const long long v = strtoll(env, NULL, 10);
+        return v > 0 && v < (long long)DS4_N_VOCAB ? (uint32_t)v : DS4_N_VOCAB;
+    }
+#ifdef DS4_HAS_QWEN4_METAL
+    const uint32_t proc_default = ds4_gpu_qwen4_mtp_draft_rows_default();
+    if (proc_default > 0 && proc_default < DS4_N_VOCAB) return proc_default;
+#endif
+    return DS4_N_VOCAB;
 }
 /* top-k blocks per query: radix select (DS4_QWEN4_NO_IDX_SELECT=1 restores the argsort path) */
 static int qwen4_idx_select(ds4_gpu_tensor *sel, const ds4_gpu_tensor *score, const ds4_gpu_tensor *tile_max,

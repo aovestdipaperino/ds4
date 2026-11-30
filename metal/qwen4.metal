@@ -4212,6 +4212,384 @@ template [[host_name("kernel_qwen4_moe_mm_down_naxc64")]] kernel void kernel_qwe
 #undef QWEN4_NAX_MID_SIG_FLOAT
 #undef QWEN4_NAX_DOWN_SIG_HALF
 #undef QWEN4_NAX_DOWN_SIG_FLOAT
+
+/* --- Metal 4 TensorOps (NAX) indexer scoring & prefill attention --------- */
+
+/* Block-sparse indexer scoring on M5+ Neural Accelerators:
+ * 16 tokens x 4 heads (64 rows) against 64 blocks over K=128 in two K=64
+ * steps.  Same output and causality as kernel_qwen4_idx_score_mm. */
+kernel void kernel_qwen4_idx_score_mm_nax(
+        constant ds4_metal_args_qwen4_idx_score & args,
+        device const float *iq,          /* [T][4*128] */
+        device const half  *block_key,   /* [n_blocks][128] */
+        device float       *score,       /* [T][n_blocks] */
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    const uint b0 = tgpig.x * 64, t0 = tgpig.y * 16;
+    if (b0 >= args.n_blocks || t0 >= args.n_tokens) return;
+    threadgroup uint4 buf[1024];
+    threadgroup half *Bk = (threadgroup half *)buf;          /* [64 blk][64 k] */
+    threadgroup half *Qt = Bk + 64 * 64;                     /* [64 row][64 k] */
+    threadgroup float *Cs = (threadgroup float *)buf;        /* [64 row][64 blk] after loop */
+
+    auto tA = tensor(Bk, dextents<int32_t, 2>(64, 64));
+    auto tB = tensor(Qt, dextents<int32_t, 2>(64, 64));
+    matmul2d<matmul2d_descriptor(64, 64, 64, false, true, false,
+                                 matmul2d_descriptor::mode::multiply_accumulate),
+             execution_simdgroups<4>> mm;
+    auto cT = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) { if (cT.is_valid_element(i)) cT[i] = 0.0f; }
+
+    for (uint k0 = 0; k0 < 128; k0 += 64) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 64 * 8; i += 128) {
+            const uint blk = i >> 3, seg = i & 7, gb = b0 + blk;
+            const uint4 v = gb < args.n_blocks
+                ? ((device const uint4 *)(block_key + (uint64_t)gb * 128 + k0))[seg]
+                : uint4(0u);
+            ((threadgroup uint4 *)(Bk + blk * 64))[seg] = v;
+        }
+        for (uint i = tid; i < 64 * 16; i += 128) {
+            const uint r = i >> 4, seg = i & 15;
+            const uint tok = t0 + (r >> 2), h = r & 3;
+            const float4 v = tok < args.n_tokens
+                ? *(device const float4 *)(iq + (uint64_t)tok * 512 + h * 128 + k0 + seg * 4)
+                : float4(0.0f);
+            *(threadgroup half4 *)(Qt + r * 64 + seg * 4) = half4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sB = tB.slice(0, 0);
+        auto sA = tA.slice(0, 0);
+        mm.run(sB, sA, cT);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        auto tC = tensor(Cs, dextents<int32_t, 2>(64, 64));
+        auto sC = tC.slice(0, 0);
+        cT.store(sC);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 16 * 64; i += 128) {
+        const uint lt = i >> 6, lb = i & 63, tok = t0 + lt, gb = b0 + lb;
+        if (tok >= args.n_tokens || gb >= args.n_blocks) continue;
+        const uint visible = (args.pos0 + tok + 1) / args.ratio;
+        float sum = -3.0e38f;
+        if (gb < visible) {
+            sum = 0.0f;
+            for (uint h = 0; h < 4; h++) sum += max(Cs[(lt * 4 + h) * 64 + lb], 0.0f);
+        }
+        score[(uint64_t)tok * args.n_blocks + gb] = sum;
+    }
+}
+
+/* Prefill gated-GQA attention (D=256, group<=16) on M5+ Neural Accelerators:
+ * 32 keys per tile (2x kernel_qwen4_attn_mm), NAX Q*K^T and P*V, online
+ * softmax with direct cooperative-tensor rescaling. */
+#define QWEN4_AMM_NAX_KT 32
+
+kernel void kernel_qwen4_attn_mm_nax(
+        constant ds4_metal_args_qwen4_attn_decode & args,
+        device const float   *q,          /* [T][H*D] */
+        device const float   *gate,       /* [T][H*D] */
+        device const half    *k_cache,    /* [cap][Hkv*D] */
+        device const half    *v_cache,    /* [cap][Hkv*D] */
+        device const int32_t *sel_tokens, /* [T][sel_stride] */
+        device const uint32_t *n_sel,     /* [T] */
+        device float         *out,        /* [T][H*D] */
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    const uint kvh = tgpig.x, tok = tgpig.y;
+    if (kvh >= args.n_head_kv || tok >= args.n_tokens) return;
+    constexpr uint D = 256;
+    constexpr uint KT = QWEN4_AMM_NAX_KT;
+    const uint H = args.n_head, Hkv = args.n_head_kv, group = H / Hkv;
+    const uint qpos = args.pos0 + tok;
+    const uint n = args.use_sel ? n_sel[tok] : qpos + 1;
+    device const int32_t *sel = sel_tokens + (uint64_t)tok * args.sel_stride;
+
+    threadgroup half  Qs[16 * D];           /* 8 KB: scaled queries */
+    threadgroup half  KV[KT * D];           /* 16 KB: K tile, then V tile, then float O[16*D] */
+    threadgroup float Sx[16 * KT];          /* 2 KB: Q*K^T scores */
+    threadgroup half  Ps[16 * KT];          /* 1 KB: softmax probabilities */
+    threadgroup int   kpos[KT];
+    threadgroup float m_row[16];
+    threadgroup float l_row[16];
+    threadgroup float corr_row[16];
+    threadgroup uint  need_rescale;
+
+    for (uint i = tid; i < 16 * D; i += 128) {
+        const uint r = i / D, d = i % D;
+        Qs[i] = r < group ? (half)(q[((uint64_t)tok * H + kvh * group + r) * D + d] * args.scale) : (half)0.0h;
+    }
+    if (tid < 16) {
+        m_row[tid] = -3.0e38f;
+        l_row[tid] = 0.0f;
+        corr_row[tid] = 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto tQ = tensor(Qs, dextents<int32_t, 2>(D, 16));
+    auto tK = tensor(KV, dextents<int32_t, 2>(D, KT));
+    auto tP = tensor(Ps, dextents<int32_t, 2>(KT, 16));
+    auto tV0 = tensor(KV, dextents<int32_t, 2>(128, KT));
+    auto tV1 = tensor(KV + 128, dextents<int32_t, 2>(128, KT));
+
+    matmul2d<matmul2d_descriptor(16, KT, D, false, true, false,
+                                 matmul2d_descriptor::mode::multiply),
+             execution_simdgroups<4>> mm_qk;
+    matmul2d<matmul2d_descriptor(16, 128, KT, false, false, false,
+                                 matmul2d_descriptor::mode::multiply_accumulate),
+             execution_simdgroups<4>> mm_pv;
+
+    auto cO0 = mm_pv.get_destination_cooperative_tensor<decltype(tP), decltype(tV0), float>();
+    auto cO1 = mm_pv.get_destination_cooperative_tensor<decltype(tP), decltype(tV1), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < cO0.get_capacity(); ++i) { if (cO0.is_valid_element(i)) cO0[i] = 0.0f; }
+#pragma unroll
+    for (uint16_t i = 0; i < cO1.get_capacity(); ++i) { if (cO1.is_valid_element(i)) cO1[i] = 0.0f; }
+
+    /* Softmax thread mapping: 16 rows x 8 lanes/row (within 32-lane simdgroup) */
+    const uint sr = tid >> 3;         /* 0..15 */
+    const uint sc = (tid & 7u) * 4u;  /* 0,4,8,...,28 */
+
+    for (uint t0 = 0; t0 < n; t0 += KT) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < KT) {
+            const uint idx = t0 + tid;
+            const int p = idx < n ? (args.use_sel ? sel[idx] : (int)idx) : -1;
+            kpos[tid] = p > (int)qpos ? -1 : p;
+        }
+        if (tid == 0) need_rescale = 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* Load K[KT][256] into KV (16 bytes/vec4 * 32 vecs/row = 1024 uint4s -> 8 per thread) */
+        for (uint i = tid; i < KT * 32; i += 128) {
+            const uint key = i >> 5, seg = i & 31u;
+            const int p = kpos[key];
+            const uint64_t row = ((uint64_t)max(p, 0) * Hkv + kvh) * D;
+            ((threadgroup uint4 *)(KV + key * D))[seg] =
+                p >= 0 ? ((device const uint4 *)(k_cache + row))[seg] : uint4(0u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* S = Q * K^T -> Sx[16][KT] */
+        {
+            auto cS = mm_qk.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+            auto sQ = tQ.slice(0, 0);
+            auto sK = tK.slice(0, 0);
+            mm_qk.run(sQ, sK, cS);
+            auto tS = tensor(Sx, dextents<int32_t, 2>(KT, 16));
+            auto sS = tS.slice(0, 0);
+            cS.store(sS);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* Online softmax across 8 lanes per row, then load V into KV */
+        {
+            float sv[4];
+            bool valid[4];
+            float mx = -3.0e38f;
+#pragma unroll
+            for (uint c = 0; c < 4; c++) {
+                const uint key = sc + c;
+                valid[c] = kpos[key] >= 0;
+                sv[c] = valid[c] ? Sx[sr * KT + key] : -3.0e38f;
+                mx = max(mx, sv[c]);
+            }
+            mx = max(mx, simd_shuffle_xor(mx, 1));
+            mx = max(mx, simd_shuffle_xor(mx, 2));
+            mx = max(mx, simd_shuffle_xor(mx, 4));
+            const float m_old = m_row[sr];
+            const float m_new = max(m_old, mx);
+            const float corr = exp(m_old - m_new);
+            float rs = 0.0f;
+#pragma unroll
+            for (uint c = 0; c < 4; c++) {
+                const float pv = valid[c] ? exp(sv[c] - m_new) : 0.0f;
+                rs += pv;
+                Ps[sr * KT + sc + c] = (half)pv;
+            }
+            rs += simd_shuffle_xor(rs, 1);
+            rs += simd_shuffle_xor(rs, 2);
+            rs += simd_shuffle_xor(rs, 4);
+            if ((tid & 7u) == 0u) {
+                l_row[sr] = l_row[sr] * corr + rs;
+                m_row[sr] = m_new;
+                corr_row[sr] = corr;
+                if (t0 > 0 && corr != 1.0f) need_rescale = 1u;
+            }
+        }
+
+        /* Load V[KT][256] into KV; note KV is laid out with stride 256 so we
+         * stage the two 128-wide halves contiguously: V0[KT][128] at KV,
+         * V1[KT][128] at KV + KT*128 for clean contiguous tensor extents. */
+        for (uint i = tid; i < KT * 32; i += 128) {
+            const uint key = i >> 5, seg = i & 31u;
+            const int p = kpos[key];
+            const uint64_t row = ((uint64_t)max(p, 0) * Hkv + kvh) * D;
+            const uint4 v = p >= 0 ? ((device const uint4 *)(v_cache + row))[seg] : uint4(0u);
+            if (seg < 16u) {
+                ((threadgroup uint4 *)(KV + key * 128))[seg] = v;
+            } else {
+                ((threadgroup uint4 *)(KV + KT * 128 + key * 128))[seg - 16u] = v;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* Rescale accumulators by corr_row[r] only when at least one row's max grew */
+        if (need_rescale) {
+#pragma unroll
+            for (uint16_t i = 0; i < cO0.get_capacity(); ++i) {
+                if (cO0.is_valid_element(i)) {
+                    const auto idx = cO0.get_multidimensional_index(i);
+                    cO0[i] *= corr_row[idx[1]];
+                }
+            }
+#pragma unroll
+            for (uint16_t i = 0; i < cO1.get_capacity(); ++i) {
+                if (cO1.is_valid_element(i)) {
+                    const auto idx = cO1.get_multidimensional_index(i);
+                    cO1[i] *= corr_row[idx[1]];
+                }
+            }
+        }
+
+        /* O += P * V (two 128-wide halves) */
+        {
+            auto tVh0 = tensor(KV, dextents<int32_t, 2>(128, KT));
+            auto tVh1 = tensor(KV + KT * 128, dextents<int32_t, 2>(128, KT));
+            auto sP = tP.slice(0, 0);
+            auto sV0 = tVh0.slice(0, 0);
+            auto sV1 = tVh1.slice(0, 0);
+            mm_pv.run(sP, sV0, cO0);
+            mm_pv.run(sP, sV1, cO1);
+        }
+    }
+
+    /* Normalize and store through KV (reused as float[16][256] = 16 KB) */
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 16) {
+        corr_row[tid] = l_row[tid] > 0.0f ? 1.0f / l_row[tid] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (uint16_t i = 0; i < cO0.get_capacity(); ++i) {
+        if (cO0.is_valid_element(i)) {
+            const auto idx = cO0.get_multidimensional_index(i);
+            cO0[i] *= corr_row[idx[1]];
+        }
+    }
+#pragma unroll
+    for (uint16_t i = 0; i < cO1.get_capacity(); ++i) {
+        if (cO1.is_valid_element(i)) {
+            const auto idx = cO1.get_multidimensional_index(i);
+            cO1[i] *= corr_row[idx[1]];
+        }
+    }
+    {
+        threadgroup float *Of = (threadgroup float *)KV;
+        auto tO0 = tensor(Of, dextents<int32_t, 2>(128, 16));
+        auto tO1 = tensor(Of + 16 * 128, dextents<int32_t, 2>(128, 16));
+        auto sO0 = tO0.slice(0, 0);
+        auto sO1 = tO1.slice(0, 0);
+        cO0.store(sO0);
+        cO1.store(sO1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        threadgroup const float *Of = (threadgroup const float *)KV;
+        for (uint i = tid; i < 16 * D; i += 128) {
+            const uint r = i / D, d = i % D;
+            if (r >= group) continue;
+            const float val = d < 128u ? Of[r * 128u + d] : Of[16u * 128u + r * 128u + (d - 128u)];
+            const uint64_t o = ((uint64_t)tok * H + kvh * group + r) * D + d;
+            out[o] = val * qwen4_sigmoid(gate[o]);
+        }
+    }
+}
+
+struct ds4_metal_args_qwen4_dense_mm_nax {
+    uint32_t n_tokens;
+    uint32_t in_dim;
+    uint32_t out_rows;
+    uint32_t weight_type;
+    uint32_t row_bytes;
+    uint32_t n_split;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+
+/* Metal 4 TensorOps (NAX) prefill GEMM for F32 dense/router weights:
+ * 64 output rows x 64 tokens x 32 K per step, 128 threads (4 simdgroups),
+ * full float32 operands (lossless, matches FP32 tolerance). */
+kernel void kernel_qwen4_dense_mm_f32_nax(
+        constant ds4_metal_args_qwen4_dense_mm_nax & args,
+        device const char  *w,          /* [out_rows][in_dim] float */
+        device const float *x,          /* [T][in_dim] */
+        device float       *out,        /* [T][out_rows] */
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    const uint row0 = tgpig.x * 64u;
+    const uint t0 = tgpig.y * 64u;
+    if (row0 >= args.out_rows || t0 >= args.n_tokens) return;
+
+    threadgroup float buf[4096];                     /* 16 KB total */
+    threadgroup float *As = buf;                     /* [64 row][32 k] = 8 KB */
+    threadgroup float *Bs = buf + 64 * 32;           /* [64 tok][32 k] = 8 KB */
+    threadgroup float *Cs = buf;                     /* [64 tok][64 row] = 16 KB */
+
+    auto tA = tensor(As, dextents<int32_t, 2>(32, 64));
+    auto tB = tensor(Bs, dextents<int32_t, 2>(32, 64));
+    matmul2d<matmul2d_descriptor(64, 64, 32, false, true, false,
+                                 matmul2d_descriptor::mode::multiply_accumulate),
+             execution_simdgroups<4>> mm;
+    auto cT = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) { if (cT.is_valid_element(i)) cT[i] = 0.0f; }
+
+    const uint nk = args.in_dim / 32u;
+    for (uint kb = 0; kb < nk; kb++) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 64u * 8u; i += 128u) {
+            const uint r = i >> 3, seg = i & 7u;
+            const uint gr = row0 + r;
+            const float4 v = gr < args.out_rows
+                ? *(device const float4 *)((device const float *)(w + (uint64_t)gr * args.row_bytes) + kb * 32u + seg * 4u)
+                : float4(0.0f);
+            *(threadgroup float4 *)(As + r * 32u + seg * 4u) = v;
+        }
+        for (uint i = tid; i < 64u * 8u; i += 128u) {
+            const uint tok = i >> 3, seg = i & 7u;
+            const uint gt = t0 + tok;
+            const float4 v = gt < args.n_tokens
+                ? *(device const float4 *)(x + (uint64_t)gt * args.in_dim + kb * 32u + seg * 4u)
+                : float4(0.0f);
+            *(threadgroup float4 *)(Bs + tok * 32u + seg * 4u) = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sB = tB.slice(0, 0);
+        auto sA = tA.slice(0, 0);
+        mm.run(sB, sA, cT);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        auto tC = tensor(Cs, dextents<int32_t, 2>(64, 64));
+        auto sC = tC.slice(0, 0);
+        cT.store(sC);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 64u * 64u; i += 128u) {
+        const uint lt = i >> 6, lr = i & 63u;
+        const uint gt = t0 + lt, gr = row0 + lr;
+        if (gt < args.n_tokens && gr < args.out_rows) {
+            out[(uint64_t)gt * args.out_rows + gr] = Cs[lt * 64u + lr];
+        }
+    }
+}
 #endif /* DS4_METAL_HAS_TENSOR */
 /* --- prefill: dense tiled GEMM for f32/f16/q8_0 weights ----------------- */
 
